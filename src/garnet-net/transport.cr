@@ -38,19 +38,52 @@ module Garnet::Net
     end
   end
 
-  # Simulated network impairment parameters for `LoopbackBus`.
+  # Simulated network impairment parameters for `LoopbackBus` and
+  # `SimulatedNetwork` links.
+  #
+  # *latency_ms* is the one-way base delay and *jitter_ms* a uniform ± spread
+  # around it. *loss_rate*, *duplicate_rate* and *reorder_rate* are
+  # probabilities per packet; a reordered packet is held back an extra 25 to
+  # 65 ms. *bandwidth* caps a link in bytes per second (0 means unlimited):
+  # packets queue behind each other, and a packet that would wait behind more
+  # than *queue_limit* bytes is dropped. `LoopbackBus` applies latency, jitter,
+  # loss, duplication and reordering; bandwidth and queueing need a
+  # `SimulatedNetwork`.
   struct NetworkConditions
     getter latency_ms : Float64
     getter jitter_ms : Float64
     getter loss_rate : Float64
     getter reorder_rate : Float64
+    getter duplicate_rate : Float64
+    getter bandwidth : Float64
+    getter queue_limit : Int32
     getter seed : UInt64
 
     def initialize(@latency_ms : Float64 = 0.0, @jitter_ms : Float64 = 0.0,
                    @loss_rate : Float64 = 0.0, @reorder_rate : Float64 = 0.0,
-                   @seed : UInt64 = 1_u64)
+                   @seed : UInt64 = 1_u64, *, @duplicate_rate : Float64 = 0.0,
+                   @bandwidth : Float64 = 0.0, @queue_limit : Int32 = 65_536)
+      raise ArgumentError.new("Latency must be nonnegative") unless @latency_ms >= 0.0
+      raise ArgumentError.new("Jitter must be nonnegative") unless @jitter_ms >= 0.0
       raise ArgumentError.new("Loss rate must be in 0..1") unless 0.0 <= @loss_rate <= 1.0
       raise ArgumentError.new("Reorder rate must be in 0..1") unless 0.0 <= @reorder_rate <= 1.0
+      raise ArgumentError.new("Duplicate rate must be in 0..1") unless 0.0 <= @duplicate_rate <= 1.0
+      raise ArgumentError.new("Bandwidth must be nonnegative") unless @bandwidth >= 0.0
+      raise ArgumentError.new("Queue limit must be positive") unless @queue_limit > 0
+    end
+
+    # A perfect link: no delay, loss or cap.
+    def self.perfect : self
+      new
+    end
+
+    # Returns a copy with the given fields changed.
+    def copy_with(*, latency_ms : Float64 = @latency_ms, jitter_ms : Float64 = @jitter_ms,
+                  loss_rate : Float64 = @loss_rate, reorder_rate : Float64 = @reorder_rate,
+                  duplicate_rate : Float64 = @duplicate_rate, bandwidth : Float64 = @bandwidth,
+                  queue_limit : Int32 = @queue_limit, seed : UInt64 = @seed) : self
+      NetworkConditions.new(latency_ms, jitter_ms, loss_rate, reorder_rate, seed,
+        duplicate_rate: duplicate_rate, bandwidth: bandwidth, queue_limit: queue_limit)
     end
   end
 
@@ -75,6 +108,7 @@ module Garnet::Net
     getter conditions : NetworkConditions
     getter dropped_packets : Int64 = 0_i64
     getter sent_packets : Int64 = 0_i64
+    getter duplicated_packets : Int64 = 0_i64
     @rng : DeterministicRng
     @queues = {} of PeerId => Array(InFlight)
     @peers = Set(PeerId).new
@@ -100,9 +134,12 @@ module Garnet::Net
         @dropped_packets += 1
         return
       end
-      delay = compute_delay
       queue = @queues[to]? || return
-      queue << InFlight.new(from, to, channel, payload.dup, reliable, now + delay)
+      queue << InFlight.new(from, to, channel, payload.dup, reliable, now + compute_delay)
+      if @conditions.duplicate_rate > 0.0 && @rng.next_f64 < @conditions.duplicate_rate
+        @duplicated_packets += 1
+        queue << InFlight.new(from, to, channel, payload.dup, reliable, now + compute_delay)
+      end
     end
 
     def drain(peer : PeerId, now : Float64, & : Packet ->) : Nil
@@ -165,28 +202,71 @@ module Garnet::Net
 
   # Reliability, sequencing, ACK, retransmission, and ordered delivery layer
   # wrapping any unreliable `Transport` (Loopback, UDP, etc.).
+  #
+  # ACKs of packets that were never retransmitted give round-trip samples
+  # (Karn's rule), smoothed per peer as in RFC 6298 (`#rtt`). With
+  # *adaptive_rto* the retransmission timeout per peer follows
+  # `srtt + 4 * rttvar`, never below *rto*, and each retransmission of a
+  # packet doubles its own timeout (up to `MAX_BACKOFF` times). Until a peer
+  # has a clean sample, the ACK of a retransmitted packet seeds the estimate
+  # with the time since its first send, an upper bound, so a link slower
+  # than the initial timeout gets measured instead of flooded. Without
+  # *adaptive_rto* the timeout is always *rto*.
   class ReliableTransport < Transport
     private class PendingSend
       getter to : PeerId
       getter channel : Channel
       getter seq : UInt32
       getter frame : Bytes
+      getter first_sent : Float64
       property last_sent : Float64
+      property retries = 0
+
+      def retransmitted? : Bool
+        @retries > 0
+      end
 
       def initialize(@to : PeerId, @channel : Channel, @seq : UInt32, @frame : Bytes, @last_sent : Float64)
+        @first_sent = @last_sent
       end
     end
 
     getter inner : Transport
     getter rto : Float64
+    getter? adaptive_rto : Bool
     getter retransmissions : Int64 = 0_i64
+    # Reliable packets delivered twice by the wire and discarded.
+    getter duplicates_discarded : Int64 = 0_i64
+    @srtt = {} of PeerId => Float64
+    @rttvar = {} of PeerId => Float64
+
+    # Largest factor a packet's adaptive timeout backs off by.
+    MAX_BACKOFF = 4
     @next_seq = {} of Tuple(PeerId, Channel) => UInt32
     @expected_seq = {} of Tuple(PeerId, Channel) => UInt32
     @reorder_buf = {} of Tuple(PeerId, Channel) => Hash(UInt32, Bytes)
     @pending = {} of Tuple(PeerId, Channel, UInt32) => PendingSend
     @last_now : Float64 = 0.0
 
-    def initialize(@inner : Transport, @rto : Float64 = 0.08)
+    def initialize(@inner : Transport, @rto : Float64 = 0.08, *, @adaptive_rto : Bool = false)
+    end
+
+    # Smoothed round-trip time to *peer* in seconds, or `nil` before the
+    # first sample.
+    def rtt(peer : PeerId) : Float64?
+      @srtt[peer]?
+    end
+
+    # Smoothed round-trip times of every peer with a sample.
+    def rtts : Hash(PeerId, Float64)
+      @srtt.dup
+    end
+
+    # Retransmission timeout currently used for *peer*.
+    def rto_for(peer : PeerId) : Float64
+      return @rto unless @adaptive_rto
+      srtt = @srtt[peer]? || return @rto
+      {srtt + 4.0 * (@rttvar[peer]? || 0.0), @rto}.max
     end
 
     def local_peer : PeerId
@@ -232,9 +312,12 @@ module Garnet::Net
 
     private def resend_expired(now : Float64) : Nil
       @pending.each_value do |entry|
-        next unless now - entry.last_sent >= @rto
+        timeout = rto_for(entry.to)
+        timeout *= {1 << entry.retries, MAX_BACKOFF}.min if @adaptive_rto
+        next unless now - entry.last_sent >= timeout
         @inner.send(entry.to, entry.frame, channel: entry.channel, reliable: false)
         entry.last_sent = now
+        entry.retries += 1
         @retransmissions += 1
       end
     end
@@ -250,7 +333,13 @@ module Garnet::Net
       body = raw.payload[HEADER_SIZE, len]
 
       if kind == PACKET_ACK
-        @pending.delete({raw.peer, channel, seq})
+        if acked = @pending.delete({raw.peer, channel, seq})
+          if !acked.retransmitted?
+            sample_rtt(raw.peer, @last_now - acked.first_sent)
+          elsif !@srtt.has_key?(raw.peer)
+            sample_rtt(raw.peer, @last_now - acked.first_sent)
+          end
+        end
         return
       end
       return unless kind == PACKET_DATA
@@ -264,6 +353,18 @@ module Garnet::Net
       deliver_reliable(raw.peer, channel, seq, body, delivered)
     end
 
+    private def sample_rtt(peer : PeerId, sample : Float64) : Nil
+      sample = {sample, 0.0}.max
+      if srtt = @srtt[peer]?
+        rttvar = @rttvar[peer]? || 0.0
+        @rttvar[peer] = 0.75 * rttvar + 0.25 * (srtt - sample).abs
+        @srtt[peer] = 0.875 * srtt + 0.125 * sample
+      else
+        @srtt[peer] = sample
+        @rttvar[peer] = sample / 2.0
+      end
+    end
+
     private def send_ack(to : PeerId, channel : Channel, seq : UInt32) : Nil
       ack = encode_frame(PACKET_ACK, channel, 0_u8, seq, Bytes.empty)
       @inner.send(to, ack, channel: channel, reliable: false)
@@ -273,8 +374,11 @@ module Garnet::Net
                                  body : Bytes, delivered : Array(Packet)) : Nil
       key = {peer, channel}
       expected = @expected_seq[key]? || 1_u32
-      return if seq < expected
       buf = (@reorder_buf[key] ||= {} of UInt32 => Bytes)
+      if seq < expected || buf.has_key?(seq)
+        @duplicates_discarded += 1
+        return
+      end
       buf[seq] = body.dup
       while ready = buf.delete(expected)
         delivered << Packet.new(peer, channel, ready, true)
