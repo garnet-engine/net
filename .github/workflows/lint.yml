@@ -1,0 +1,21 @@
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ameba:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: "1.19.1"
+      - name: Install ameba
+        run: |
+          git clone --depth 1 --branch v1.7.0 https://github.com/crystal-ameba/ameba.git /tmp/ameba
+          cd /tmp/ameba && shards build --release
+      - run: crystal tool format --check
+      - run: /tmp/ameba/bin/ameba

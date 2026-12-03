@@ -1,0 +1,22 @@
+name: garnet-net
+version: 0.1.0
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+description: |
+  Networking, snapshot delta replication, typed RPCs, interest management, and client-side prediction/rollback for Garnet.
+
+dependencies:
+  garnet-ecs:
+    github: garnet-engine/ecs
+    branch: main
+  garnet-input:
+    github: garnet-engine/input
+    branch: main
+  garnet-runtime:
+    github: garnet-engine/runtime
+    branch: main
+
+crystal: ">= 1.19.1"
+license: MIT
