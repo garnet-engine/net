@@ -222,15 +222,37 @@ module Garnet::Net
             next unless spatial.within?(obs.x, obs.y, obs.z, obs.radius)
           end
         end
-        comps = {} of String => Hash(String, JSON::Any)
-        @codecs.each do |name, codec|
-          if fields = codec.capture.call(entity)
-            comps[name] = fields
-          end
-        end
-        entities[net_id.id] = EntitySnapshot.new(net_id.id, net_id.owner, net_id.authority, comps)
+        capture_entity(entity).try { |snapshot| entities[net_id.id] = snapshot }
       end
       WorldSnapshot.new(tick, entities)
+    end
+
+    # Captures one entity's replicated components (codec name to fields),
+    # or `nil` when it has no `NetId` or is dead.
+    def capture_entity(entity : Garnet::Entity) : EntitySnapshot?
+      return if entity.dead?
+      net_id = entity[NetId]? || return
+      comps = {} of String => Hash(String, JSON::Any)
+      @codecs.each do |name, codec|
+        if fields = codec.capture.call(entity)
+          comps[name] = fields
+        end
+      end
+      EntitySnapshot.new(net_id.id, net_id.owner, net_id.authority, comps)
+    end
+
+    # Finds the live entity carrying `NetId` *net_id* in *world*.
+    def self.find(world : Garnet::World, net_id : UInt32) : Garnet::Entity?
+      found = nil.as(Garnet::Entity?)
+      world.query(NetId) do |entity, id|
+        found = entity if id.id == net_id && !entity.dead?
+      end
+      found
+    end
+
+    # Names of the registered codecs, in registration order.
+    def codec_names : Array(String)
+      @codecs.keys
     end
 
     # Applies a `SnapshotDelta` from *sender* onto *world*, honoring authority rules.
