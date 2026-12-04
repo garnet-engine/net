@@ -18,5 +18,9 @@ dependencies:
     github: garnet-engine/runtime
     branch: main
 
+targets:
+  shared_state_check:
+    main: tools/shared_state_check.cr
+
 crystal: ">= 1.19.1"
 license: MIT

@@ -16,7 +16,13 @@ jobs:
       - run: shards install
       - run: crystal spec
       - name: Run peer session specs on worker threads
-        run: crystal spec -Dpreview_mt -Dexecution_context spec/peer_session_spec.cr
+        run: crystal spec -Dpreview_mt -Dexecution_context spec/peer_session_spec.cr spec/multiplayer_arena_spec.cr spec/client_prediction_spec.cr
+      - name: Run the multiplayer arena example
+        run: crystal run examples/multiplayer_arena.cr
+      - name: Measure snapshot bandwidth
+        run: crystal run bench/snapshot_bandwidth.cr
+      - name: Check the examples for shared process-wide state
+        run: crystal run tools/shared_state_check.cr -- examples
 
   windows:
     runs-on: windows-latest

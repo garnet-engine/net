@@ -1,7 +1,5 @@
-require "spec"
+require "./spec_helper"
 require "./support/arena_game"
-
-alias Net = Garnet::Net
 
 private struct Arena
   getter session : Net::PeerSession
@@ -88,7 +86,7 @@ private def build_arena(seed : UInt64, jobs : Garnet::Jobs? = nil) : Arena
   conditions = {
     1_u32 => {Net::NetworkConditions.new(latency_ms: 60.0, jitter_ms: 15.0, loss_rate: 0.05, reorder_rate: 0.1, duplicate_rate: 0.05), nil},
     2_u32 => {Net::NetworkConditions.new(latency_ms: 120.0, jitter_ms: 30.0, loss_rate: 0.1),
-              Net::NetworkConditions.new(latency_ms: 120.0, jitter_ms: 30.0, loss_rate: 0.1, bandwidth: 16_000.0, queue_limit: 2_500)},
+              Net::NetworkConditions.new(latency_ms: 120.0, jitter_ms: 30.0, loss_rate: 0.1, bandwidth: 2_500.0, queue_limit: 200)},
     3_u32 => {Net::NetworkConditions.new(latency_ms: 30.0, jitter_ms: 5.0, loss_rate: 0.02), nil},
   }
   client_games = {} of Net::PeerId => ArenaGame::Client
@@ -142,20 +140,35 @@ describe Net::PeerSession do
     stats[1_u32].duplicated_in.should be > 0
     stats[2_u32].lost_in.should be > 0
     session.network.link(0_u32, 2_u32).stats.queue_dropped.should be > 0
-    session.network.link(0_u32, 3_u32).stats.disconnect_dropped.should be > 0
+    # The server stops sending to a disconnected client; the client's own
+    # sends are dropped.
     session.network.link(3_u32, 0_u32).stats.disconnect_dropped.should be > 0
-    # RTT reflects each link's latency (plus framing and tick delays).
-    stats[0_u32].rtt_ms[1_u32].should be > 100.0
-    stats[0_u32].rtt_ms[2_u32].should be > stats[0_u32].rtt_ms[1_u32]
-    stats[0_u32].rtt_ms[3_u32].should be < stats[0_u32].rtt_ms[1_u32]
+    # No reliable traffic, so no ACK-based RTT; `Ping` measures it below.
+    stats[0_u32].rtt_ms.should be_empty
     stats.each_value do |peer_stats|
       peer_stats.replicated_entities.should eq(7)
       peer_stats.connected.should be_true
     end
-    stats[0_u32].retransmissions.should be > 0
-    # Snapshots travel on the reliable channel, inputs on the game's channel.
-    stats[0_u32].channels.map(&.channel).should contain(Net::CHANNEL_REL)
+    # Compact snapshots travel unreliably and are acknowledged; inputs go on
+    # the game's channel. Nothing is sent reliably, so nothing is resent.
+    stats[0_u32].channels.map(&.channel).should contain(Net::CHANNEL_SNAPSHOT)
+    stats[0_u32].channels.map(&.channel).should_not contain(Net::CHANNEL_REL)
+    stats[1_u32].channels.find!(&.channel.==(Net::CHANNEL_SNAPSHOT_ACK)).bytes_out.should be > 0
     stats[1_u32].channels.find!(&.channel.==(ArenaGame::CHANNEL_INPUT)).bytes_out.should be > 0
+    stats[0_u32].retransmissions.should eq(0)
+    # Client 1's link reorders and duplicates, so it dropped stale snapshots.
+    session.peer(1_u32).world.plugin(Net::ClientReplication).stale_dropped.should be > 0
+
+    # Clients ping the server: RTT tracks each link's latency both ways,
+    # jitter its jitter; the server answers but doesn't ping.
+    pings = session.clients.map { |client| stats[client.id].ping[0_u32] }
+    pings.each(&.measured?.should(be_true))
+    pings[0].rtt.should be_close(0.120 + 0.017, 0.03)
+    pings[1].rtt.should be > pings[0].rtt
+    pings[2].rtt.should be < pings[0].rtt
+    pings[1].jitter.should be > pings[2].jitter
+    pings[1].lost.should be > 0
+    stats[0_u32].ping.should be_empty
 
     # The outage cost client 3 inputs, so the server skipped some and the
     # client rolled back and replayed.
@@ -459,7 +472,7 @@ describe Net::ServerReplication do
   it "filters by each client's interest and resends everything after forget" do
     registry = ArenaGame.registry
     session = Net::PeerSession.new
-    replication = Net::ServerReplication.new(registry, observer: ->(_world : Garnet::World, peer : Net::PeerId) : Net::InterestObserver? do
+    replication = Net::ServerReplication.new(registry, encoding: :json, observer: ->(_world : Garnet::World, peer : Net::PeerId) : Net::InterestObserver? do
       Net::InterestObserver.new(peer, peer == 1_u32 ? 0_f32 : 100_f32, 0_f32, 0_f32, 5_f32)
     end)
     session.add_server do |peer|

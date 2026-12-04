@@ -28,11 +28,17 @@ module Garnet::Net
 
     # :nodoc:
     def initialize(@id : PeerId, @role : Role, @wire : SimTransport, @tick_seconds : Float64,
-                   rto : Float64, adaptive_rto : Bool)
+                   rto : Float64, adaptive_rto : Bool, ping_interval : Float64? = nil)
       @world = Garnet::World.new(fixed_seconds: @tick_seconds.to_f32)
       @transport = ReliableTransport.new(@wire, rto, adaptive_rto: adaptive_rto)
       @endpoint = Endpoint.new(@id, @role, @transport)
       @world.add_plugin(EndpointPlugin.new(@endpoint))
+      ping_interval.try { |interval| @world.add_plugin(Ping.new(interval: interval)) }
+    end
+
+    # This peer's `Ping`, when the session pings.
+    def ping : Ping?
+      @world.resource?(Ping)
     end
 
     def server? : Bool
@@ -116,6 +122,10 @@ module Garnet::Net
   # its receiver at the next step at the earliest. Peers with the same tick
   # rate run in lockstep; others run at their own rate on the shared clock.
   #
+  # Every peer gets a `Ping` (clients ping every *ping_interval* seconds;
+  # `nil` turns it off), so stats have RTT and jitter. `#record_stats` keeps
+  # a `StatsTimeline` of every peer's stats for timeline scrubbing.
+  #
   # With `#jobs` set, peers step at once on the pool's workers. Each World
   # and transport is touched by one thread at a time, and the network is
   # only touched between steps, so the results match a serial run.
@@ -131,11 +141,16 @@ module Garnet::Net
     property jobs : Garnet::Jobs? = nil
     getter rto : Float64
     getter? adaptive_rto : Bool
+    getter ping_interval : Float64?
+    # The stats ring buffer, once `#record_stats` started one.
+    getter timeline : StatsTimeline? = nil
 
     def initialize(*, seed : UInt64 = 1_u64, @tick_seconds : Float64 = 1.0 / 60.0,
                    @rto : Float64 = 0.1, @adaptive_rto : Bool = true,
-                   default_conditions : NetworkConditions = NetworkConditions.new)
+                   default_conditions : NetworkConditions = NetworkConditions.new,
+                   @ping_interval : Float64? = 0.25)
       raise ArgumentError.new("tick_seconds must be positive") unless @tick_seconds > 0.0
+      @ping_interval.try { |interval| raise ArgumentError.new("ping_interval must be positive") unless interval > 0.0 }
       @network = SimulatedNetwork.new(seed, default_conditions)
     end
 
@@ -196,6 +211,21 @@ module Garnet::Net
       @network.collect
       @time = target
       @steps += 1
+      if (timeline = @timeline) && timeline.due?(@time)
+        timeline.record(@time, @steps, stats)
+      end
+    end
+
+    # Starts keeping every peer's stats in a ring buffer: *rate* samples
+    # per second for the last *seconds*. The first sample is taken after
+    # the next step. Replaces an earlier timeline.
+    def record_stats(*, rate : Float64 = 10.0, seconds : Float64 = 30.0) : StatsTimeline
+      @timeline = StatsTimeline.new(rate: rate, seconds: seconds)
+    end
+
+    # Stops sampling stats and drops the timeline.
+    def stop_recording : Nil
+      @timeline = nil
     end
 
     # Steps until session time has advanced by *seconds*.
@@ -258,7 +288,7 @@ module Garnet::Net
 
     private def add_peer(id : PeerId, role : Role, tick_seconds : Float64) : Peer
       raise ArgumentError.new("tick_seconds must be positive") unless tick_seconds > 0.0
-      peer = Peer.new(id, role, @network.attach(id), tick_seconds, @rto, @adaptive_rto)
+      peer = Peer.new(id, role, @network.attach(id), tick_seconds, @rto, @adaptive_rto, @ping_interval)
       @peers << peer
       @peers.sort_by!(&.id)
       peer

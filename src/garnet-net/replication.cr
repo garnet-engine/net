@@ -28,6 +28,16 @@ module Garnet::Net
     end
   end
 
+  # The newest client input tick the server applied to an entity's owner,
+  # replicated with the state it produced. `ServerInputs` sets it and
+  # `ClientPrediction` reconciles against it.
+  struct InputAck < Garnet::Component
+    getter tick : UInt32
+
+    def initialize(@tick : UInt32 = 0_u32)
+    end
+  end
+
   # World position + visibility radius for spatial interest management.
   struct SpatialInterest < Garnet::Component
     getter x : Float32
@@ -68,6 +78,23 @@ module Garnet::Net
     getter entities : Hash(UInt32, EntitySnapshot)
 
     def initialize(@tick : UInt32, @entities : Hash(UInt32, EntitySnapshot) = {} of UInt32 => EntitySnapshot)
+    end
+
+    # The snapshot *delta* leads to from this one (its baseline): entities
+    # despawned, spawned, and changed fields merged, at the delta's tick.
+    def apply(delta : SnapshotDelta) : WorldSnapshot
+      entities = @entities.dup
+      delta.despawned.each { |id| entities.delete(id) }
+      delta.spawned.each { |entity| entities[entity.net_id] = entity }
+      delta.changed.each do |id, comps|
+        current = entities[id]? || next
+        merged = current.components.dup
+        comps.each do |name, fields|
+          merged[name] = (merged[name]?.try(&.dup) || {} of String => JSON::Any).merge!(fields)
+        end
+        entities[id] = current.copy_with(components: merged)
+      end
+      WorldSnapshot.new(delta.tick, entities)
     end
 
     # Computes a delta from *baseline* (or `nil` for a full initial snapshot) to `self`.
@@ -191,24 +218,85 @@ module Garnet::Net
 
   # Registry of replicated component codecs supporting snapshot capture,
   # spatial interest filtering, delta compression, and authority-checked apply.
+  #
+  # A codec registered with *fields* (a `Field` per value, in order) is sent
+  # compactly: quantized numbers travel as varint deltas against the
+  # client's acknowledged baseline. Captured values are quantized on the
+  # server too, so the server's baselines hold exactly what clients
+  # reconstruct. Codecs without *fields* still work in compact snapshots,
+  # sending each changed field's name and a tagged value.
+  #
+  # Every registry has the `"net.input_ack"` codec for `InputAck`.
   class ReplicationRegistry
-    private record Codec,
+    # :nodoc:
+    record Codec,
       name : String,
+      index : Int32,
+      fields : Array(Field)?,
       capture : Proc(Garnet::Entity, Hash(String, JSON::Any)?),
       apply : Proc(Garnet::World, Garnet::Entity, Hash(String, JSON::Any), Nil)
 
     @codecs = {} of String => Codec
+    @by_index = [] of Codec
+
+    def initialize
+      register("net.input_ack", InputAck,
+        encode: ->(ack : InputAck) { {"tick" => JSON::Any.new(ack.tick.to_i64)} },
+        decode: ->(prev : InputAck?, patch : Hash(String, JSON::Any)) do
+          InputAck.new(patch["tick"]?.try(&.as_i64.to_u32) || prev.try(&.tick) || 0_u32)
+        end,
+        fields: [Field.int("tick")])
+    end
 
     def register(name : String, type : T.class,
                  encode : Proc(T, Hash(String, JSON::Any)),
-                 decode : Proc(T?, Hash(String, JSON::Any), T)) : Nil forall T
-      capture = ->(entity : Garnet::Entity) { entity[T]?.try { |comp| encode.call(comp) } }
+                 decode : Proc(T?, Hash(String, JSON::Any), T),
+                 *, fields : Array(Field)? = nil) : Nil forall T
+      raise ArgumentError.new("Codec #{name} is already registered") if @codecs.has_key?(name)
+      raise ArgumentError.new("Codec #{name} has more than 64 fields") if fields && fields.size > 64
+      if fields && fields.map(&.name).uniq!.size != fields.size
+        raise ArgumentError.new("Codec #{name} lists a field twice")
+      end
+      capture = ->(entity : Garnet::Entity) do
+        entity[T]?.try do |comp|
+          values = encode.call(comp)
+          fields ? ReplicationRegistry.normalize(name, values, fields) : values
+        end
+      end
       apply = ->(world : Garnet::World, entity : Garnet::Entity, patch : Hash(String, JSON::Any)) do
         updated = decode.call(entity[T]?, patch)
         world.set(entity, updated)
         nil
       end
-      @codecs[name] = Codec.new(name, capture, apply)
+      codec = Codec.new(name, @by_index.size, fields, capture, apply)
+      @codecs[name] = codec
+      @by_index << codec
+    end
+
+    # :nodoc:
+    def codec?(name : String) : Codec?
+      @codecs[name]?
+    end
+
+    # :nodoc:
+    def codec_at?(index : Int32) : Codec?
+      @by_index[index]?
+    end
+
+    # Quantizes *values* by *fields*, the way they will reach clients.
+    protected def self.normalize(name : String, values : Hash(String, JSON::Any),
+                                 fields : Array(Field)) : Hash(String, JSON::Any)
+      values.each_key do |key|
+        unless fields.any?(&.name.==(key))
+          raise ArgumentError.new("Codec #{name} captured field #{key.inspect}, which its fields don't list")
+        end
+      end
+      out = {} of String => JSON::Any
+      fields.each do |field|
+        value = values[field.name]? || next
+        out[field.name] = field.normalize(value)
+      end
+      out
     end
 
     # Captures a `WorldSnapshot` at *tick*, optionally filtered by *observer* spatial interest.
@@ -250,9 +338,10 @@ module Garnet::Net
       found
     end
 
-    # Names of the registered codecs, in registration order.
+    # Names of the registered codecs, in registration order (the built-in
+    # `"net.input_ack"` first).
     def codec_names : Array(String)
-      @codecs.keys
+      @by_index.map(&.name)
     end
 
     # Applies a `SnapshotDelta` from *sender* onto *world*, honoring authority rules.

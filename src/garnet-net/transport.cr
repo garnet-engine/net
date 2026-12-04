@@ -6,6 +6,15 @@ module Garnet::Net
   CHANNEL_UNREL =  0_u8
   CHANNEL_REL   =  1_u8
   CHANNEL_RPC   =  2_u8
+  # Channels 16 to 31 are reserved for garnet-net's own traffic.
+  # Compact snapshots (`SnapshotEncoding::Compact`), unreliable and sequenced.
+  CHANNEL_SNAPSHOT = 16_u8
+  # A client's acknowledgement of the newest snapshot it applied.
+  CHANNEL_SNAPSHOT_ACK = 17_u8
+  # `Ping` requests and replies.
+  CHANNEL_PING = 18_u8
+  # Client inputs for `ServerInputs`, sent by `ClientPrediction`.
+  CHANNEL_INPUT = 19_u8
   HEADER_SIZE   =    11
   PACKET_DATA   =  1_u8
   PACKET_ACK    =  2_u8

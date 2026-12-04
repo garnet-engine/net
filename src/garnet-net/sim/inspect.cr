@@ -22,7 +22,11 @@ module Garnet::Net
   # Byte counts are wire bytes (with `ReliableTransport` framing). *lost_out*
   # counts packets this peer sent that never arrived (loss, full queues,
   # disconnection); *lost_in* the same for packets sent to it. *rtt_ms* is
-  # the smoothed round-trip time to each peer it has heard ACKs from.
+  # the smoothed round-trip time to each peer it has heard reliable ACKs
+  # from; *ping* has `Ping`'s measurements (RTT, jitter, lost pings) per
+  # peer. *prediction* and *inputs* are the World's `PredictionStats` and
+  # `InputStats`, when it has them. The stats are copies, frozen at the
+  # time they were taken.
   record PeerStats,
     peer : PeerId,
     role : Role,
@@ -37,7 +41,10 @@ module Garnet::Net
     duplicated_in : Int64,
     retransmissions : Int64,
     channels : Array(ChannelStats),
-    replicated_entities : Int32 do
+    replicated_entities : Int32,
+    ping : Hash(PeerId, PingStats),
+    prediction : PredictionStats?,
+    inputs : InputStats? do
     # Builds the stats of *peer* on *network*.
     def self.of(peer : Peer, network : SimulatedNetwork) : self
       wire = peer.wire
@@ -65,9 +72,12 @@ module Garnet::Net
       end
       rtts = {} of PeerId => Float64
       peer.transport.rtts.to_a.sort_by!(&.[0]).each { |(id, seconds)| rtts[id] = seconds * 1000.0 }
+      ping = {} of PeerId => PingStats
+      peer.world.resource?(Ping).try { |pinger| pinger.all.to_a.sort_by!(&.[0]).each { |(id, stats)| ping[id] = stats.dup } }
       new(peer.id, peer.role, peer.tick, peer.clock, network.connected?(peer.id), rtts,
         wire.packets_sent, wire.packets_received, lost_out, lost_in, dup_in,
-        peer.transport.retransmissions, channels, peer.replicated_entities)
+        peer.transport.retransmissions, channels, peer.replicated_entities, ping,
+        peer.world.resource?(PredictionStats).try(&.dup), peer.world.resource?(InputStats).try(&.dup))
     end
 
     # Fraction of this peer's outgoing packets that never arrived.
@@ -99,6 +109,11 @@ module Garnet::Net
         json.field "retransmissions", retransmissions
         json.field "channels", channels
         json.field "replicated_entities", replicated_entities
+        json.field "ping" do
+          json.object { ping.each { |id, stats| json.field id.to_s, stats } }
+        end
+        json.field "prediction", prediction
+        json.field "inputs", inputs
       end
     end
   end
