@@ -8,6 +8,9 @@ description: |
   Networking, snapshot delta replication, typed RPCs, interest management, and client-side prediction/rollback for Garnet.
 
 dependencies:
+  garnet-reflect:
+    github: garnet-engine/reflect
+    branch: main
   garnet-ecs:
     github: garnet-engine/ecs
     branch: main
