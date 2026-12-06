@@ -14,10 +14,24 @@ module Garnet::Net
   # `Ping` requests and replies.
   CHANNEL_PING = 18_u8
   # Client inputs for `ServerInputs`, sent by `ClientPrediction`.
-  CHANNEL_INPUT = 19_u8
-  HEADER_SIZE   =    11
-  PACKET_DATA   =  1_u8
-  PACKET_ACK    =  2_u8
+  CHANNEL_INPUT     = 19_u8
+  HEADER_SIZE       =    11
+  FRAG_HEADER_SIZE  =     8
+  DEFAULT_MTU       =  1200
+  PACKET_DATA       =  1_u8
+  PACKET_ACK        =  2_u8
+  PACKET_FRAG       =  3_u8
+  PACKET_HELLO      =  4_u8
+  PACKET_WELCOME    =  5_u8
+  PACKET_KEEPALIVE  =  6_u8
+  PACKET_DISCONNECT =  7_u8
+
+  # Connection lifecycle state tracked by `ReliableTransport`.
+  enum SessionState
+    Disconnected
+    Connecting
+    Connected
+  end
 
   # One received payload delivered by a `Transport`.
   record Packet,
@@ -240,24 +254,112 @@ module Garnet::Net
       end
     end
 
+    private class ReassemblyBuffer
+      getter frag_count : Int32
+      getter created_at : Float64
+      getter parts : Array(Bytes?)
+      property received : Int32 = 0
+
+      def initialize(@frag_count : Int32, @created_at : Float64)
+        @parts = Array(Bytes?).new(@frag_count, nil)
+      end
+
+      def add(index : Int32, data : Bytes) : Bytes?
+        return if index < 0 || index >= @frag_count
+        if @parts[index].nil?
+          @parts[index] = data.dup
+          @received += 1
+        end
+        return unless @received == @frag_count
+        total = @parts.sum { |part| part ? part.size : 0 }
+        merged = Bytes.new(total)
+        offset = 0
+        @parts.each do |part|
+          next unless part
+          part.copy_to(merged[offset, part.size])
+          offset += part.size
+        end
+        merged
+      end
+    end
+
+    private class PacedItem
+      getter to : PeerId
+      getter channel : Channel
+      getter payload : Bytes
+      getter? reliable : Bool
+
+      def initialize(@to : PeerId, @channel : Channel, @payload : Bytes, @reliable : Bool)
+      end
+    end
+
+    # Wraparound-safe 32-bit sequence number comparisons (RFC 1982).
+    def self.seq_gt?(first : UInt32, second : UInt32) : Bool
+      diff = first &- second
+      diff > 0_u32 && diff < 0x8000_0000_u32
+    end
+
+    def self.seq_lt?(first : UInt32, second : UInt32) : Bool
+      seq_gt?(second, first)
+    end
+
     getter inner : Transport
     getter rto : Float64
     getter? adaptive_rto : Bool
+    getter? congestion_control : Bool
+    property mtu : Int32
+    property fragment_timeout : Float64
+    property max_retries : Int32?
+    property keepalive_interval : Float64?
+    property peer_timeout : Float64?
+    property on_connect : Proc(PeerId, Nil)?
+    property on_disconnect : Proc(PeerId, Nil)?
     getter retransmissions : Int64 = 0_i64
     # Reliable packets delivered twice by the wire and discarded.
     getter duplicates_discarded : Int64 = 0_i64
+    getter fragments_sent : Int64 = 0_i64
+    getter fragments_reassembled : Int64 = 0_i64
+    getter sack_acks_processed : Int64 = 0_i64
     @srtt = {} of PeerId => Float64
     @rttvar = {} of PeerId => Float64
+    @cwnd = {} of PeerId => Float64
+    @ssthresh = {} of PeerId => Float64
+    @paced = {} of PeerId => Deque(PacedItem)
+    @session_state = {} of PeerId => SessionState
+    @last_heard = {} of PeerId => Float64
+    @last_keepalive_sent = {} of PeerId => Float64
 
     # Largest factor a packet's adaptive timeout backs off by.
-    MAX_BACKOFF = 4
+    MAX_BACKOFF      =     4
+    INITIAL_CWND     =  32.0
+    MIN_CWND         =   2.0
+    MAX_CWND         = 512.0
+    INITIAL_SSTHRESH =  64.0
+
     @next_seq = {} of Tuple(PeerId, Channel) => UInt32
     @expected_seq = {} of Tuple(PeerId, Channel) => UInt32
+    @recv_highest = {} of Tuple(PeerId, Channel) => UInt32
+    @recv_bits = {} of Tuple(PeerId, Channel) => UInt32
     @reorder_buf = {} of Tuple(PeerId, Channel) => Hash(UInt32, Bytes)
     @pending = {} of Tuple(PeerId, Channel, UInt32) => PendingSend
+    @reassembly = {} of Tuple(PeerId, Channel, UInt32) => ReassemblyBuffer
+    @next_msg_id : UInt32 = 0_u32
     @last_now : Float64 = 0.0
 
-    def initialize(@inner : Transport, @rto : Float64 = 0.08, *, @adaptive_rto : Bool = false)
+    def initialize(
+      @inner : Transport,
+      @rto : Float64 = 0.08,
+      *,
+      @adaptive_rto : Bool = false,
+      @congestion_control : Bool = false,
+      @mtu : Int32 = DEFAULT_MTU,
+      @fragment_timeout : Float64 = 5.0,
+      @max_retries : Int32? = nil,
+      @keepalive_interval : Float64? = nil,
+      @peer_timeout : Float64? = nil,
+      @on_connect : Proc(PeerId, Nil)? = nil,
+      @on_disconnect : Proc(PeerId, Nil)? = nil,
+    )
     end
 
     # Smoothed round-trip time to *peer* in seconds, or `nil` before the
@@ -269,6 +371,31 @@ module Garnet::Net
     # Smoothed round-trip times of every peer with a sample.
     def rtts : Hash(PeerId, Float64)
       @srtt.dup
+    end
+
+    # Current AIMD congestion window (in packets) for *peer*.
+    def cwnd(peer : PeerId) : Float64
+      @cwnd.fetch(peer, INITIAL_CWND)
+    end
+
+    # Current session lifecycle state for *peer*.
+    def session_state(peer : PeerId) : SessionState
+      @session_state.fetch(peer, SessionState::Disconnected)
+    end
+
+    # Initiates a session handshake (`PACKET_HELLO`) to *peer*.
+    def connect(peer : PeerId) : Nil
+      @session_state[peer] = SessionState::Connecting
+      @last_heard[peer] = @last_now
+      frame = encode_frame(PACKET_HELLO, CHANNEL_REL, 0_u8, 0_u32, Bytes.empty)
+      @inner.send(peer, frame, channel: CHANNEL_REL, reliable: false)
+    end
+
+    # Sends a graceful `PACKET_DISCONNECT` to *peer* and clears its pending state.
+    def disconnect(peer : PeerId) : Nil
+      frame = encode_frame(PACKET_DISCONNECT, CHANNEL_REL, 0_u8, 0_u32, Bytes.empty)
+      @inner.send(peer, frame, channel: CHANNEL_REL, reliable: false)
+      drop_peer(peer)
     end
 
     # Retransmission timeout currently used for *peer*.
@@ -288,30 +415,35 @@ module Garnet::Net
 
     def close : Nil
       @pending.clear
+      @reassembly.clear
+      @paced.clear
       @inner.close
     end
 
     def send(to : PeerId, payload : Bytes, *, channel : Channel = CHANNEL_UNREL, reliable : Bool = false) : Nil
-      unless reliable
-        frame = encode_frame(PACKET_DATA, channel, 0_u8, 0_u32, payload)
-        @inner.send(to, frame, channel: channel, reliable: false)
+      if @mtu > 0 && payload.size > max_unfragmented_payload
+        send_fragmented(to, payload, channel, reliable)
         return
       end
-      key = {to, channel}
-      seq = (@next_seq[key]? || 0_u32) &+ 1_u32
-      @next_seq[key] = seq
-      frame = encode_frame(PACKET_DATA, channel, 1_u8, seq, payload)
-      @pending[{to, channel, seq}] = PendingSend.new(to, channel, seq, frame, @last_now)
-      @inner.send(to, frame, channel: channel, reliable: false)
+      if reliable && @congestion_control && in_flight_for(to) >= cwnd(to).to_i
+        queue = (@paced[to] ||= Deque(PacedItem).new)
+        queue << PacedItem.new(to, channel, payload.dup, reliable)
+        return
+      end
+      send_single(to, channel, payload, reliable, PACKET_DATA)
     end
 
     def receive(now : Float64) : Array(Packet)
       @last_now = now
       resend_expired(now)
+      prune_stale_fragments(now)
+      tick_sessions(now)
       delivered = [] of Packet
       @inner.receive(now).each do |raw|
+        @last_heard[raw.peer] = now
         handle_wire_packet(raw, delivered)
       end
+      flush_paced if @congestion_control
       delivered
     end
 
@@ -319,16 +451,135 @@ module Garnet::Net
       @pending.size
     end
 
+    private def max_unfragmented_payload : Int32
+      {@mtu - HEADER_SIZE, 64}.max
+    end
+
+    private def max_fragment_chunk : Int32
+      {@mtu - HEADER_SIZE - FRAG_HEADER_SIZE, 32}.max
+    end
+
+    private def send_fragmented(to : PeerId, payload : Bytes, channel : Channel, reliable : Bool) : Nil
+      chunk_max = max_fragment_chunk
+      frag_count = (payload.size + chunk_max - 1) // chunk_max
+      raise ArgumentError.new("Payload exceeds maximum fragment count (65535)") if frag_count > UInt16::MAX
+      @next_msg_id &+= 1_u32
+      msg_id = @next_msg_id
+
+      frag_count.times do |idx|
+        start = idx * chunk_max
+        len = {chunk_max, payload.size - start}.min
+        frag_body = Bytes.new(FRAG_HEADER_SIZE + len)
+        IO::ByteFormat::BigEndian.encode(msg_id, frag_body[0, 4])
+        IO::ByteFormat::BigEndian.encode(idx.to_u16, frag_body[4, 2])
+        IO::ByteFormat::BigEndian.encode(frag_count.to_u16, frag_body[6, 2])
+        payload[start, len].copy_to(frag_body[FRAG_HEADER_SIZE, len])
+        send_single(to, channel, frag_body, reliable, PACKET_FRAG)
+        @fragments_sent += 1
+      end
+    end
+
+    private def send_single(to : PeerId, channel : Channel, payload : Bytes, reliable : Bool, kind : UInt8) : Nil
+      unless reliable
+        frame = encode_frame(kind, channel, 0_u8, 0_u32, payload)
+        @inner.send(to, frame, channel: channel, reliable: false)
+        return
+      end
+      key = {to, channel}
+      seq = (@next_seq[key]? || 0_u32) &+ 1_u32
+      @next_seq[key] = seq
+      frame = encode_frame(kind, channel, 1_u8, seq, payload)
+      @pending[{to, channel, seq}] = PendingSend.new(to, channel, seq, frame, @last_now)
+      @inner.send(to, frame, channel: channel, reliable: false)
+    end
+
+    private def in_flight_for(peer : PeerId) : Int32
+      count = 0
+      @pending.each_key { |(to, _, _)| count += 1 if to == peer }
+      count
+    end
+
+    private def flush_paced : Nil
+      @paced.each do |peer, queue|
+        limit = cwnd(peer).to_i
+        in_flight = in_flight_for(peer)
+        while !queue.empty? && in_flight < limit
+          item = queue.shift
+          send_single(item.to, item.channel, item.payload, item.reliable?, PACKET_DATA)
+          in_flight += 1 if item.reliable?
+        end
+      end
+    end
+
+    private def on_congestion_ack(peer : PeerId) : Nil
+      return unless @congestion_control
+      cur = @cwnd.fetch(peer, INITIAL_CWND)
+      thresh = @ssthresh.fetch(peer, INITIAL_SSTHRESH)
+      next_cwnd = cur < thresh ? cur + 1.0 : cur + (1.0 / cur)
+      @cwnd[peer] = {next_cwnd, MAX_CWND}.min
+    end
+
+    private def on_congestion_loss(peer : PeerId) : Nil
+      return unless @congestion_control
+      cur = @cwnd.fetch(peer, INITIAL_CWND)
+      halved = {cur * 0.5, MIN_CWND}.max
+      @ssthresh[peer] = halved
+      @cwnd[peer] = halved
+    end
+
     private def resend_expired(now : Float64) : Nil
+      dropped_peers = [] of PeerId
       @pending.each_value do |entry|
         timeout = rto_for(entry.to)
         timeout *= {1 << entry.retries, MAX_BACKOFF}.min if @adaptive_rto
         next unless now - entry.last_sent >= timeout
+        if (limit = @max_retries) && entry.retries >= limit
+          dropped_peers << entry.to unless dropped_peers.includes?(entry.to)
+          next
+        end
         @inner.send(entry.to, entry.frame, channel: entry.channel, reliable: false)
         entry.last_sent = now
         entry.retries += 1
         @retransmissions += 1
+        on_congestion_loss(entry.to)
       end
+      dropped_peers.each { |peer| drop_peer(peer) }
+    end
+
+    private def prune_stale_fragments(now : Float64) : Nil
+      return if @reassembly.empty?
+      @reassembly.reject! { |_, buf| now - buf.created_at >= @fragment_timeout }
+    end
+
+    private def tick_sessions(now : Float64) : Nil
+      if interval = @keepalive_interval
+        @session_state.each do |peer, state|
+          next unless state.connected?
+          last_sent = @last_keepalive_sent[peer]? || 0.0
+          if now - last_sent >= interval
+            @last_keepalive_sent[peer] = now
+            frame = encode_frame(PACKET_KEEPALIVE, CHANNEL_REL, 0_u8, 0_u32, Bytes.empty)
+            @inner.send(peer, frame, channel: CHANNEL_REL, reliable: false)
+          end
+        end
+      end
+      if timeout = @peer_timeout
+        timed_out = [] of PeerId
+        @last_heard.each do |peer, seen_at|
+          next unless @session_state[peer]?.try { |state| !state.disconnected? }
+          timed_out << peer if now - seen_at >= timeout
+        end
+        timed_out.each { |peer| drop_peer(peer) }
+      end
+    end
+
+    private def drop_peer(peer : PeerId) : Nil
+      was_active = @session_state[peer]?.try { |state| !state.disconnected? } || false
+      @session_state[peer] = SessionState::Disconnected
+      @pending.reject! { |(to, _, _), _| to == peer }
+      @paced.delete(peer)
+      @reassembly.reject! { |(from, _, _), _| from == peer }
+      @on_disconnect.try(&.call(peer)) if was_active
     end
 
     private def handle_wire_packet(raw : Packet, delivered : Array(Packet)) : Nil
@@ -341,25 +592,110 @@ module Garnet::Net
       return if HEADER_SIZE + len > raw.payload.size
       body = raw.payload[HEADER_SIZE, len]
 
-      if kind == PACKET_ACK
-        if acked = @pending.delete({raw.peer, channel, seq})
-          if !acked.retransmitted?
-            sample_rtt(raw.peer, @last_now - acked.first_sent)
-          elsif !@srtt.has_key?(raw.peer)
-            sample_rtt(raw.peer, @last_now - acked.first_sent)
-          end
+      case kind
+      when PACKET_ACK
+        handle_ack(raw.peer, channel, seq, body)
+      when PACKET_HELLO
+        handle_hello(raw.peer)
+      when PACKET_WELCOME
+        mark_connected(raw.peer)
+      when PACKET_KEEPALIVE
+        # `@last_heard` already updated on receive.
+      when PACKET_DISCONNECT
+        drop_peer(raw.peer)
+      when PACKET_DATA, PACKET_FRAG
+        handle_data_or_frag(kind, raw.peer, channel, rel_flag, seq, body, delivered)
+      end
+    end
+
+    private def handle_hello(peer : PeerId) : Nil
+      mark_connected(peer)
+      welcome = encode_frame(PACKET_WELCOME, CHANNEL_REL, 0_u8, 0_u32, Bytes.empty)
+      @inner.send(peer, welcome, channel: CHANNEL_REL, reliable: false)
+    end
+
+    private def mark_connected(peer : PeerId) : Nil
+      was_connected = @session_state[peer]?.try(&.connected?) || false
+      @session_state[peer] = SessionState::Connected
+      @last_heard[peer] = @last_now
+      @on_connect.try(&.call(peer)) unless was_connected
+    end
+
+    private def handle_ack(peer : PeerId, channel : Channel, seq : UInt32, body : Bytes) : Nil
+      process_single_ack(peer, channel, seq)
+      return unless body.size >= 4
+      ack_bits = IO::ByteFormat::BigEndian.decode(UInt32, body[0, 4])
+      32.times do |bit|
+        next if (ack_bits & (1_u32 << bit)) == 0_u32
+        sack_seq = seq &- (bit + 1).to_u32
+        if process_single_ack(peer, channel, sack_seq)
+          @sack_acks_processed += 1
         end
-        return
       end
-      return unless kind == PACKET_DATA
+    end
 
+    private def process_single_ack(peer : PeerId, channel : Channel, seq : UInt32) : Bool
+      acked = @pending.delete({peer, channel, seq}) || return false
+      if !acked.retransmitted? || !@srtt.has_key?(peer)
+        sample_rtt(peer, @last_now - acked.first_sent)
+      end
+      on_congestion_ack(peer)
+      true
+    end
+
+    private def handle_data_or_frag(
+      kind : UInt8,
+      peer : PeerId,
+      channel : Channel,
+      rel_flag : UInt8,
+      seq : UInt32,
+      body : Bytes,
+      delivered : Array(Packet),
+    ) : Nil
       if rel_flag == 0_u8
-        delivered << Packet.new(raw.peer, channel, body, false)
+        deliver_payload(kind, peer, channel, body, false, delivered)
         return
       end
 
-      send_ack(raw.peer, channel, seq)
-      deliver_reliable(raw.peer, channel, seq, body, delivered)
+      ack_bits = record_received_seq(peer, channel, seq)
+      send_ack(peer, channel, seq, ack_bits)
+      deliver_reliable(kind, peer, channel, seq, body, delivered)
+    end
+
+    private def record_received_seq(peer : PeerId, channel : Channel, seq : UInt32) : UInt32
+      key = {peer, channel}
+      highest = @recv_highest[key]?
+      bits = @recv_bits[key]? || 0_u32
+      if highest.nil?
+        @recv_highest[key] = seq
+        @recv_bits[key] = 0_u32
+        return 0_u32
+      end
+      if ReliableTransport.seq_gt?(seq, highest)
+        shift = seq &- highest
+        bits = shift < 32_u32 ? ((bits << shift) | (1_u32 << (shift - 1_u32))) : 0_u32
+        @recv_highest[key] = seq
+        @recv_bits[key] = bits
+      elsif ReliableTransport.seq_lt?(seq, highest)
+        diff = highest &- seq
+        if diff >= 1_u32 && diff <= 32_u32
+          bits |= (1_u32 << (diff - 1_u32))
+          @recv_bits[key] = bits
+        end
+      end
+      compute_sack_bits_for(seq, @recv_highest[key], @recv_bits[key])
+    end
+
+    private def compute_sack_bits_for(ack_seq : UInt32, highest : UInt32, highest_bits : UInt32) : UInt32
+      return highest_bits if ack_seq == highest
+      result = 0_u32
+      if ReliableTransport.seq_lt?(ack_seq, highest)
+        delta = highest &- ack_seq
+        if delta < 32_u32
+          result = highest_bits >> delta
+        end
+      end
+      result
     end
 
     private def sample_rtt(peer : PeerId, sample : Float64) : Nil
@@ -374,26 +710,52 @@ module Garnet::Net
       end
     end
 
-    private def send_ack(to : PeerId, channel : Channel, seq : UInt32) : Nil
-      ack = encode_frame(PACKET_ACK, channel, 0_u8, seq, Bytes.empty)
+    private def send_ack(to : PeerId, channel : Channel, seq : UInt32, ack_bits : UInt32) : Nil
+      sack_body = Bytes.new(4)
+      IO::ByteFormat::BigEndian.encode(ack_bits, sack_body)
+      ack = encode_frame(PACKET_ACK, channel, 0_u8, seq, sack_body)
       @inner.send(to, ack, channel: channel, reliable: false)
     end
 
-    private def deliver_reliable(peer : PeerId, channel : Channel, seq : UInt32,
+    private def deliver_reliable(kind : UInt8, peer : PeerId, channel : Channel, seq : UInt32,
                                  body : Bytes, delivered : Array(Packet)) : Nil
       key = {peer, channel}
       expected = @expected_seq[key]? || 1_u32
       buf = (@reorder_buf[key] ||= {} of UInt32 => Bytes)
-      if seq < expected || buf.has_key?(seq)
+      if ReliableTransport.seq_lt?(seq, expected) || buf.has_key?(seq)
         @duplicates_discarded += 1
         return
       end
-      buf[seq] = body.dup
+      # Tag stored body with 1-byte kind prefix so fragments and data preserve order.
+      tagged = Bytes.new(body.size + 1)
+      tagged[0] = kind
+      body.copy_to(tagged[1, body.size]) unless body.empty?
+      buf[seq] = tagged
       while ready = buf.delete(expected)
-        delivered << Packet.new(peer, channel, ready, true)
+        deliver_payload(ready[0], peer, channel, ready[1..], true, delivered)
         expected &+= 1_u32
       end
       @expected_seq[key] = expected
+    end
+
+    private def deliver_payload(kind : UInt8, peer : PeerId, channel : Channel,
+                                body : Bytes, reliable : Bool, delivered : Array(Packet)) : Nil
+      if kind == PACKET_DATA
+        delivered << Packet.new(peer, channel, body, reliable)
+        return
+      end
+      return if body.size < FRAG_HEADER_SIZE
+      msg_id = IO::ByteFormat::BigEndian.decode(UInt32, body[0, 4])
+      frag_idx = IO::ByteFormat::BigEndian.decode(UInt16, body[4, 2]).to_i
+      frag_count = IO::ByteFormat::BigEndian.decode(UInt16, body[6, 2]).to_i
+      return if frag_count <= 0 || frag_idx >= frag_count
+      key = {peer, channel, msg_id}
+      reasm = (@reassembly[key] ||= ReassemblyBuffer.new(frag_count, @last_now))
+      if merged = reasm.add(frag_idx, body[FRAG_HEADER_SIZE..])
+        @reassembly.delete(key)
+        @fragments_reassembled += 1
+        delivered << Packet.new(peer, channel, merged, reliable)
+      end
     end
 
     private def encode_frame(kind : UInt8, channel : Channel, rel : UInt8,
@@ -409,33 +771,64 @@ module Garnet::Net
     end
   end
 
-  # Non-blocking IPv4 UDP transport suitable for LAN/internet multiplayer and
-  # wrapped by `ReliableTransport` for reliable sequenced channels.
+  # Non-blocking IPv4/IPv6 UDP transport suitable for LAN/internet multiplayer
+  # and wrapped by `ReliableTransport` for reliable sequenced channels.
+  #
+  # A lightweight reader fiber receives datagrams cooperatively from the OS
+  # event loop and pushes them into a lock-free `Garnet::MpscQueue(Packet)`,
+  # so `#receive` never blocks the game simulation thread.
   class UdpTransport < Transport
     getter local_peer : PeerId
     getter port : Int32
+    getter? ipv6 : Bool
+    getter? accept_unknown : Bool
+    property on_unknown_peer : Proc(PeerId, Socket::IPAddress, Nil)?
     @socket : UDPSocket
     @peers = {} of PeerId => Socket::IPAddress
     @by_addr = {} of String => PeerId
-    @recv_buf = Bytes.new(65_535)
-    @closed = false
+    @peer_lock = Garnet::FiberRWLock.new
+    @incoming = Garnet::MpscQueue(Packet).new
+    @next_dynamic_peer : PeerId = 1_u32
+    @closed = Atomic(Bool).new(false)
 
-    def initialize(@local_peer : PeerId, host : String = "127.0.0.1", port : Int32 = 0)
-      @socket = UDPSocket.new
-      @socket.read_timeout = 1.millisecond
+    def initialize(
+      @local_peer : PeerId,
+      host : String = "127.0.0.1",
+      port : Int32 = 0,
+      *,
+      ipv6 : Bool? = nil,
+      @accept_unknown : Bool = false,
+      @on_unknown_peer : Proc(PeerId, Socket::IPAddress, Nil)? = nil,
+    )
+      @ipv6 = ipv6.nil? ? host.includes?(":") : ipv6
+      family = @ipv6 ? Socket::Family::INET6 : Socket::Family::INET
+      @socket = UDPSocket.new(family)
       @socket.bind(host, port)
       @port = @socket.local_address.port
+      start_reader_fiber
     end
 
     def register_peer(peer : PeerId, host : String, port : Int32) : Nil
       addr = Socket::IPAddress.new(host, port)
-      @peers[peer] = addr
-      @by_addr["#{addr.address}:#{addr.port}"] = peer
+      key = addr_key(addr)
+      @peer_lock.write do
+        @peers[peer] = addr
+        @by_addr[key] = peer
+        @next_dynamic_peer = peer &+ 1_u32 if peer >= @next_dynamic_peer
+      end
+    end
+
+    def unregister_peer(peer : PeerId) : Nil
+      @peer_lock.write do
+        if addr = @peers.delete(peer)
+          @by_addr.delete(addr_key(addr))
+        end
+      end
     end
 
     def send(to : PeerId, payload : Bytes, *, channel : Channel = CHANNEL_UNREL, reliable : Bool = false) : Nil
-      return if @closed
-      addr = @peers[to]? || raise KeyError.new("Unknown UDP peer #{to}")
+      return if @closed.get(:acquire)
+      addr = @peer_lock.read { @peers[to]? } || raise KeyError.new("Unknown UDP peer #{to}")
       frame = Bytes.new(payload.size + 1)
       frame[0] = channel
       payload.copy_to(frame[1, payload.size]) unless payload.empty?
@@ -443,35 +836,63 @@ module Garnet::Net
     end
 
     def receive(now : Float64) : Array(Packet)
-      return [] of Packet if @closed
-      received = [] of Packet
-      loop do
-        bytes_read, addr = receive_nonblock
-        break unless bytes_read && addr
-        next if bytes_read < 1
-        peer = @by_addr["#{addr.address}:#{addr.port}"]? || next
-        channel = @recv_buf[0]
-        body = @recv_buf[1, bytes_read - 1].dup
-        received << Packet.new(peer, channel, body, false)
-      end
-      received
+      return [] of Packet if @closed.get(:acquire)
+      Fiber.yield
+      @incoming.drain_all
     end
 
     def connected_peers : Array(PeerId)
-      @peers.keys.sort!
+      @peer_lock.read { @peers.keys.sort! }
     end
 
     def close : Nil
-      return if @closed
-      @closed = true
+      _, swapped = @closed.compare_and_set(false, true, :acquire_release, :acquire)
+      return unless swapped
       @socket.close
     end
 
-    private def receive_nonblock : Tuple(Int32?, Socket::IPAddress?)
-      bytes_read, addr = @socket.receive(@recv_buf)
-      {bytes_read, addr}
-    rescue IO::TimeoutError | IO::Error | Socket::Error
-      {nil, nil}
+    private def addr_key(addr : Socket::IPAddress) : String
+      "[#{addr.address}]:#{addr.port}"
+    end
+
+    private def start_reader_fiber : Nil
+      spawn(name: "garnet.udp.#{@port}") do
+        recv_buf = Bytes.new(65_535)
+        until @closed.get(:acquire)
+          begin
+            bytes_read, addr = @socket.receive(recv_buf)
+          rescue IO::Error | Socket::Error
+            break if @closed.get(:acquire)
+            next
+          end
+          next if bytes_read < 1
+          peer = resolve_sender(addr) || next
+          channel = recv_buf[0]
+          body = recv_buf[1, bytes_read - 1].dup
+          @incoming.push(Packet.new(peer, channel, body, false))
+        end
+      end
+    end
+
+    private def resolve_sender(addr : Socket::IPAddress) : PeerId?
+      key = addr_key(addr)
+      if known = @peer_lock.read { @by_addr[key]? }
+        return known
+      end
+      return unless @accept_unknown
+      assigned = @peer_lock.write do
+        if existing = @by_addr[key]?
+          existing
+        else
+          peer_id = @next_dynamic_peer
+          @next_dynamic_peer &+= 1_u32
+          @peers[peer_id] = addr
+          @by_addr[key] = peer_id
+          peer_id
+        end
+      end
+      @on_unknown_peer.try(&.call(assigned, addr))
+      assigned
     end
   end
 

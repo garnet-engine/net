@@ -10,8 +10,10 @@ module Garnet::Net
     getter? replicated_only : Bool
 
     @write_delta : Proc(Garnet::Entity, Garnet::Reflect::BinaryWriter, Bool, Bool)
+    @write_peer_delta : Proc(Garnet::Entity, PeerId, UInt32, UInt32, Int32, Garnet::Reflect::BinaryWriter, Bool, Bool)
     @apply_binary : Proc(Garnet::World, Garnet::Entity, Garnet::Reflect::BinaryReader, Nil)
     @forget_entity : Proc(UInt32, Nil)
+    @forget_peer : Proc(PeerId, Nil)
     @clear_baselines : Proc(Nil)
 
     def initialize(
@@ -19,8 +21,10 @@ module Garnet::Net
       @name : String,
       @replicated_only : Bool,
       @write_delta : Proc(Garnet::Entity, Garnet::Reflect::BinaryWriter, Bool, Bool),
+      @write_peer_delta : Proc(Garnet::Entity, PeerId, UInt32, UInt32, Int32, Garnet::Reflect::BinaryWriter, Bool, Bool),
       @apply_binary : Proc(Garnet::World, Garnet::Entity, Garnet::Reflect::BinaryReader, Nil),
       @forget_entity : Proc(UInt32, Nil),
+      @forget_peer : Proc(PeerId, Nil),
       @clear_baselines : Proc(Nil),
     )
     end
@@ -29,12 +33,28 @@ module Garnet::Net
       @write_delta.call(entity, writer, full)
     end
 
+    def write_peer_delta(
+      entity : Garnet::Entity,
+      peer : PeerId,
+      tick : UInt32,
+      base_tick : UInt32,
+      history : Int32,
+      writer : Garnet::Reflect::BinaryWriter,
+      force_full : Bool,
+    ) : Bool
+      @write_peer_delta.call(entity, peer, tick, base_tick, history, writer, force_full)
+    end
+
     def apply_binary(world : Garnet::World, entity : Garnet::Entity, reader : Garnet::Reflect::BinaryReader) : Nil
       @apply_binary.call(world, entity, reader)
     end
 
     def forget(net_id : UInt32) : Nil
       @forget_entity.call(net_id)
+    end
+
+    def forget_peer(peer : PeerId) : Nil
+      @forget_peer.call(peer)
     end
 
     def clear_baselines : Nil
@@ -56,49 +76,69 @@ module Garnet::Net
       info = T.reflect_type_info
       codec_name = name || info.id
       rep_only = info.fields.any?(&.replicate?)
+      register_reflected_json(type, info, codec_name, rep_only) unless @codecs.has_key?(codec_name)
+      @binary_by_name[codec_name]? || build_binary_codec(type, codec_name, rep_only)
+    end
 
-      unless @codecs.has_key?(codec_name)
-        encode = ->(comp : T) do
-          full_hash = comp.reflect_to_json_hash
-          if rep_only
-            filtered = {} of String => JSON::Any
-            info.fields.each do |field|
-              next unless field.replicate?
-              if val = full_hash[field.key]?
-                filtered[field.key] = val
-              end
+    private def register_reflected_json(type : T.class, info : Garnet::Reflect::TypeInfo, codec_name : String, rep_only : Bool) : Nil forall T
+      encode = ->(comp : T) do
+        full_hash = comp.reflect_to_json_hash
+        if rep_only
+          filtered = {} of String => JSON::Any
+          info.fields.each do |field|
+            next unless field.replicate?
+            if val = full_hash[field.key]?
+              filtered[field.key] = val
             end
-            filtered
-          else
-            full_hash
           end
+          filtered
+        else
+          full_hash
         end
-        decode = ->(existing : T?, patch : Hash(String, JSON::Any)) do
-          T.reflect_from_json_hash(patch, existing)
-        end
-        register(codec_name, T, encode, decode)
       end
-
-      if existing = @binary_by_name[codec_name]?
-        return existing
+      decode = ->(existing : T?, patch : Hash(String, JSON::Any)) do
+        T.reflect_from_json_hash(patch, existing)
       end
+      register(codec_name, T, encode, decode)
+    end
 
+    private def build_binary_codec(type : T.class, codec_name : String, rep_only : Bool) : ReflectedBinaryCodec forall T
       baselines = {} of UInt32 => T
+      peer_history = {} of PeerId => Hash(UInt32, Hash(UInt32, T))
+      peer_ticks = {} of PeerId => Deque(UInt32)
       idx = @binary_codecs.size
       write_delta = ->(entity : Garnet::Entity, writer : Garnet::Reflect::BinaryWriter, full : Bool) do
         comp = entity[T]?
         return false unless comp
         net_id = entity[NetId].id
         prev = full ? nil : baselines[net_id]?
-        mask = if base = prev
-                 comp.reflect_diff_mask(base, replicated_only: rep_only)
-               else
-                 UInt64::MAX
-               end
+        mask = prev ? comp.reflect_diff_mask(prev, replicated_only: rep_only) : UInt64::MAX
         return false if mask == 0_u64
         writer.write_varuint(idx.to_u64)
         comp.reflect_write_binary(writer, mask, replicated_only: rep_only)
         baselines[net_id] = comp
+        true
+      end
+      write_peer_delta = ->(entity : Garnet::Entity, peer : PeerId, tick : UInt32, base_tick : UInt32, history : Int32, writer : Garnet::Reflect::BinaryWriter, force_full : Bool) do
+        comp = entity[T]?
+        return false unless comp
+        net_id = entity[NetId].id
+        by_tick = (peer_history[peer] ||= {} of UInt32 => Hash(UInt32, T))
+        tick_order = (peer_ticks[peer] ||= Deque(UInt32).new)
+        unless by_tick.has_key?(tick)
+          by_tick[tick] = {} of UInt32 => T
+          tick_order << tick
+          while tick_order.size > history
+            by_tick.delete(tick_order.shift)
+          end
+        end
+        by_tick[tick][net_id] = comp
+
+        prev = (force_full || base_tick == 0_u32) ? nil : by_tick[base_tick]?.try(&.[net_id]?)
+        mask = prev ? comp.reflect_diff_mask(prev, replicated_only: rep_only) : UInt64::MAX
+        return false if mask == 0_u64
+        writer.write_varuint(idx.to_u64)
+        comp.reflect_write_binary(writer, mask, replicated_only: rep_only)
         true
       end
       apply_binary = ->(world : Garnet::World, entity : Garnet::Entity, reader : Garnet::Reflect::BinaryReader) do
@@ -110,12 +150,19 @@ module Garnet::Net
         baselines.delete(net_id)
         nil
       end
+      forget_peer = ->(peer : PeerId) do
+        peer_history.delete(peer)
+        peer_ticks.delete(peer)
+        nil
+      end
       clear = -> do
         baselines.clear
+        peer_history.clear
+        peer_ticks.clear
         nil
       end
 
-      binary = ReflectedBinaryCodec.new(idx, codec_name, rep_only, write_delta, apply_binary, forget, clear)
+      binary = ReflectedBinaryCodec.new(idx, codec_name, rep_only, write_delta, write_peer_delta, apply_binary, forget, forget_peer, clear)
       @binary_codecs << binary
       @binary_by_name[codec_name] = binary
       binary
@@ -161,6 +208,8 @@ module Garnet::Net
     getter registry : ReplicationRegistry
     getter last_tick : UInt32 = 0_u32
     @known_entities = Set(UInt32).new
+    @peer_known = {} of PeerId => Hash(UInt32, Set(UInt32))
+    @peer_known_ticks = {} of PeerId => Deque(UInt32)
     @entity_index = {} of UInt32 => Garnet::EntityHandle
     @writer = Garnet::Reflect::BinaryWriter.new
     @comp_scratch = Garnet::Reflect::BinaryWriter.new
@@ -168,12 +217,126 @@ module Garnet::Net
     def initialize(@registry : ReplicationRegistry)
     end
 
+    # Checks whether *bytes* starts with the `GRN1` binary snapshot magic header.
+    def self.binary_snapshot?(bytes : Bytes) : Bool
+      return false if bytes.size < 4
+      IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]) == MAGIC
+    end
+
+    # Peeks the server tick stored in a `GRN1` binary snapshot header without
+    # decoding the payload, or returns `nil` if malformed.
+    def self.peek_tick(bytes : Bytes) : UInt32?
+      return unless binary_snapshot?(bytes)
+      reader = Garnet::Reflect::BinaryReader.new(bytes[4..])
+      _base_tick = reader.read_varuint
+      reader.read_varuint.to_u32
+    rescue IO::Error
+      nil
+    end
+
     # Resets tracked entity and component baselines so the next capture emits a
     # full snapshot.
     def reset_baselines : Nil
       @last_tick = 0_u32
       @known_entities.clear
+      @peer_known.clear
+      @peer_known_ticks.clear
       @registry.binary_codecs.each(&.clear_baselines)
+    end
+
+    # Forgets all per-peer baseline history for *peer*.
+    def forget_peer(peer : PeerId) : Nil
+      @peer_known.delete(peer)
+      @peer_known_ticks.delete(peer)
+      @registry.binary_codecs.each(&.forget_peer(peer))
+    end
+
+    # Captures a compact binary delta for *peer* at *tick* diffed against
+    # *acked_tick* (or a full snapshot if *acked_tick* is `0` or no longer in
+    # the per-peer *history*). Returns `{bytes, full_snapshot, empty_delta}`.
+    def capture_delta_for_peer(
+      world : Garnet::World,
+      peer : PeerId,
+      tick : UInt32,
+      acked_tick : UInt32,
+      *,
+      history : Int32 = 64,
+      observer : InterestObserver? = nil,
+    ) : Tuple(Bytes, Bool, Bool)
+      by_tick = (@peer_known[peer] ||= {} of UInt32 => Set(UInt32))
+      tick_order = (@peer_known_ticks[peer] ||= Deque(UInt32).new)
+      base_known = acked_tick > 0_u32 ? by_tick[acked_tick]? : nil
+      full = base_known.nil?
+      effective_base = full ? 0_u32 : acked_tick
+
+      seen, visible = collect_visible(world, observer)
+      despawned = [] of UInt32
+      if base_set = base_known
+        base_set.each { |id| despawned << id unless seen.includes?(id) }
+      end
+
+      records = encode_peer_records(visible, peer, tick, effective_base, history, base_known, full)
+      by_tick[tick] = seen
+      tick_order << tick
+      while tick_order.size > history
+        by_tick.delete(tick_order.shift)
+      end
+
+      empty = !full && despawned.empty? && records.empty?
+      bytes = write_packet(effective_base, tick, despawned, records)
+      {bytes, full, empty}
+    end
+
+    private def encode_peer_records(
+      visible : Array({Garnet::Entity, NetId}),
+      peer : PeerId,
+      tick : UInt32,
+      base_tick : UInt32,
+      history : Int32,
+      base_known : Set(UInt32)?,
+      full : Bool,
+    ) : Array({NetId, Bool, Int32, Bytes})
+      records = [] of {NetId, Bool, Int32, Bytes}
+      visible.each do |entity, net_id|
+        is_spawn = base_known.nil? || !base_known.includes?(net_id.id)
+        @comp_scratch.reset
+        comp_count = 0
+        @registry.binary_codecs.each do |codec|
+          if codec.write_peer_delta(entity, peer, tick, base_tick, history, @comp_scratch, is_spawn || full)
+            comp_count += 1
+          end
+        end
+        if is_spawn || comp_count > 0
+          records << {net_id, is_spawn, comp_count, @comp_scratch.to_slice.dup}
+        end
+      end
+      records
+    end
+
+    private def write_packet(
+      base_tick : UInt32,
+      tick : UInt32,
+      despawned : Array(UInt32),
+      entity_records : Array({NetId, Bool, Int32, Bytes}),
+    ) : Bytes
+      @writer.reset
+      @writer.write_u32(MAGIC)
+      @writer.write_varuint(base_tick.to_u64)
+      @writer.write_varuint(tick.to_u64)
+      @writer.write_varuint(despawned.size.to_u64)
+      despawned.each { |id| @writer.write_varuint(id.to_u64) }
+      @writer.write_varuint(entity_records.size.to_u64)
+      entity_records.each do |net_id, is_spawn, comp_count, payload|
+        @writer.write_varuint(net_id.id.to_u64)
+        @writer.write_bool(is_spawn)
+        if is_spawn
+          @writer.write_varuint(net_id.owner.to_u64)
+          @writer.write_u8(net_id.authority.value.to_u8)
+        end
+        @writer.write_varuint(comp_count.to_u64)
+        @writer.io.write(payload)
+      end
+      @writer.to_slice.dup
     end
 
     # Captures a compact binary delta packet at *tick* directly from *world*.
