@@ -112,6 +112,10 @@ module Garnet::Net
     # on the unreliable `CHANNEL_SNAPSHOT`. A lost snapshot is never resent:
     # the next one is encoded against what the client has.
     Compact
+    # Direct zero-JSON, zero-Hash binary delta replication backed by
+    # `garnet-reflect` (`BinaryReplicator`), delta-compressed per peer against
+    # each client's newest acknowledged tick on `CHANNEL_SNAPSHOT`.
+    ReflectBinary
     # JSON (`SnapshotDelta#to_bytes`), delta-compressed against the last
     # snapshot sent, on the reliable ordered `CHANNEL_REL`. Readable on the
     # wire, for debugging; larger, and retransmitted when lost.
@@ -149,12 +153,14 @@ module Garnet::Net
     @sent = {} of PeerId => Deque(WorldSnapshot)
     @acked = {} of PeerId => UInt32
     @observer : Proc(Garnet::World, PeerId, InterestObserver?)?
+    @binary_replicator : BinaryReplicator
 
     def initialize(@registry : ReplicationRegistry, *, @send_interval : Int32 = 1,
                    @encoding : SnapshotEncoding = SnapshotEncoding::Compact, @history : Int32 = 64,
                    @observer : Proc(Garnet::World, PeerId, InterestObserver?)? = nil)
       raise ArgumentError.new("send_interval must be positive") if @send_interval < 1
       raise ArgumentError.new("history must be positive") if @history < 1
+      @binary_replicator = BinaryReplicator.new(@registry)
     end
 
     def build(world : Garnet::World) : Nil
@@ -167,6 +173,7 @@ module Garnet::Net
       @baselines.delete(peer)
       @sent.delete(peer)
       @acked.delete(peer)
+      @binary_replicator.forget_peer(peer)
     end
 
     # The snapshot the next delta to *peer* is encoded against: the newest
@@ -192,6 +199,10 @@ module Garnet::Net
       return unless @tick % @send_interval == 0
       shared = nil.as(WorldSnapshot?)
       endpoint.connected_peers.each do |peer|
+        if @encoding.reflect_binary?
+          send_reflect_binary(world, endpoint, peer)
+          next
+        end
         snapshot = if observer = @observer.try(&.call(world, peer))
                      @registry.capture(world, @tick, observer)
                    else
@@ -203,6 +214,17 @@ module Garnet::Net
           send_compact(endpoint, peer, snapshot)
         end
       end
+    end
+
+    private def send_reflect_binary(world : Garnet::World, endpoint : Endpoint, peer : PeerId) : Nil
+      observer = @observer.try(&.call(world, peer))
+      acked_tick = @acked[peer]? || 0_u32
+      bytes, full, empty = @binary_replicator.capture_delta_for_peer(
+        world, peer, @tick, acked_tick, history: @history, observer: observer
+      )
+      return if empty
+      endpoint.send(peer, bytes, channel: CHANNEL_SNAPSHOT)
+      count(bytes, full)
     end
 
     private def receive_acks(endpoint : Endpoint) : Nil
@@ -274,10 +296,12 @@ module Garnet::Net
     getter baseline_missing : Int64 = 0_i64
     @applied = Deque(WorldSnapshot).new
     @on_spawn : Proc(Garnet::World, EntitySnapshot, Garnet::Entity)?
+    @binary_replicator : BinaryReplicator
 
     def initialize(@registry : ReplicationRegistry, *, @history : Int32 = 64,
                    @on_spawn : Proc(Garnet::World, EntitySnapshot, Garnet::Entity)? = nil)
       raise ArgumentError.new("history must be positive") if @history < 1
+      @binary_replicator = BinaryReplicator.new(@registry)
     end
 
     def build(world : Garnet::World) : Nil
@@ -302,13 +326,29 @@ module Garnet::Net
       received = nil.as(PeerId?)
       endpoint.drain(CHANNEL_SNAPSHOT) do |packet|
         received = packet.peer
-        apply_compact(world, packet, spawn)
+        if BinaryReplicator.binary_snapshot?(packet.payload)
+          apply_reflect_binary(world, packet)
+        else
+          apply_compact(world, packet, spawn)
+        end
       end
-      if (peer = received) && (current = @applied.last?)
+      ack_tick = @applied.last?.try(&.tick) || @server_tick
+      if (peer = received) && ack_tick > 0_u32
         ack = Bytes.new(4)
-        IO::ByteFormat::LittleEndian.encode(current.tick, ack)
+        IO::ByteFormat::LittleEndian.encode(ack_tick, ack)
         endpoint.send(peer, ack, channel: CHANNEL_SNAPSHOT_ACK)
       end
+    end
+
+    private def apply_reflect_binary(world : Garnet::World, packet : Packet) : Nil
+      tick = BinaryReplicator.peek_tick(packet.payload) || return
+      if tick <= @server_tick
+        @stale_dropped += 1
+        return
+      end
+      @binary_replicator.apply_delta(world, packet.payload, sender: packet.peer)
+      @server_tick = tick
+      @deltas_applied += 1
     end
 
     private def apply_compact(world : Garnet::World, packet : Packet, spawn : Proc(EntitySnapshot, Garnet::Entity)?) : Nil
