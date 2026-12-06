@@ -33,11 +33,9 @@ module Garnet::Net
         @closed.set(true, :release)
       end
       spawn(name: "garnet.ws.client") do
-        begin
-          @socket.run
-        rescue IO::Error | Socket::Error
-          @closed.set(true, :release)
-        end
+        @socket.run
+      rescue IO::Error | Socket::Error
+        @closed.set(true, :release)
       end
     end
 
@@ -103,11 +101,9 @@ module Garnet::Net
       address = @server.bind_tcp(host, port)
       @port = address.port
       spawn(name: "garnet.ws.server.#{@port}") do
-        begin
-          @server.listen
-        rescue IO::Error | Socket::Error
-          @closed.set(true, :release)
-        end
+        @server.listen
+      rescue IO::Error | Socket::Error
+        @closed.set(true, :release)
       end
     end
 
@@ -140,11 +136,9 @@ module Garnet::Net
         list
       end
       sockets.each do |ws|
-        begin
-          ws.close
-        rescue IO::Error | Socket::Error
-          # Ignore close errors
-        end
+        ws.close
+      rescue IO::Error | Socket::Error
+        # Ignore close errors
       end
       @server.close
     end
